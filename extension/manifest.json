@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Proxi",
+  "version": "0.1.0",
+  "description": "Configure an explicitly authorized HTTP/HTTPS proxy.",
+  "permissions": ["storage", "proxy"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Proxi"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}
