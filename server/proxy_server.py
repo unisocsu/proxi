@@ -13,18 +13,19 @@ import ipaddress
 import logging
 import os
 import re
-import signal
 import socket
-from urllib.parse import urlsplit
 
 LOG = logging.getLogger("proxi")
 HEADER_LIMIT = 16 * 1024
 CONNECT_TIMEOUT = 10
 IDLE_TIMEOUT = 300
-HOST_RE = re.compile(r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)(?:\.(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?))*$")
+HOST_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)"
+    r"(?:\.(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?))*$"
+)
 
 
-def load_config() -> tuple[str, int, str, set[str]]:
+def load_config() -> tuple[str, int, str, str, set[str]]:
     bind = os.getenv("PROXI_BIND", "127.0.0.1")
     port = int(os.getenv("PROXI_PORT", "8080"))
     username = os.getenv("PROXI_USERNAME", "")
@@ -37,7 +38,7 @@ def load_config() -> tuple[str, int, str, set[str]]:
         raise RuntimeError("PROXI_ALLOWED_HOSTS must contain valid comma-separated DNS names")
     if not 1 <= port <= 65535:
         raise RuntimeError("PROXI_PORT must be between 1 and 65535")
-    return bind, port, username, hosts
+    return bind, port, username, password, hosts
 
 
 def host_is_allowed(host: str, allowlist: set[str]) -> bool:
@@ -46,13 +47,16 @@ def host_is_allowed(host: str, allowlist: set[str]) -> bool:
 
 
 def parse_authority(authority: str) -> tuple[str, int]:
-    # This first version deliberately accepts DNS names only, not IP literals.
+    # DNS names only in this first version; IP literals are deliberately rejected.
     if authority.count(":") != 1:
         raise ValueError("Expected hostname:port")
     host, raw_port = authority.rsplit(":", 1)
     if not HOST_RE.fullmatch(host):
         raise ValueError("Invalid hostname")
-    port = int(raw_port)
+    try:
+        port = int(raw_port)
+    except ValueError as exc:
+        raise ValueError("Invalid destination port") from exc
     if port != 443:
         raise ValueError("Only destination port 443 is permitted")
     return host.lower().rstrip("."), port
@@ -67,8 +71,7 @@ def authenticated(headers: dict[str, str], username: str, password: str) -> bool
         decoded = base64.b64decode(token, validate=True).decode("utf-8")
     except Exception:
         return False
-    expected = f"{username}:{password}"
-    return hmac.compare_digest(decoded, expected)
+    return hmac.compare_digest(decoded, f"{username}:{password}")
 
 
 async def resolve_public(host: str, port: int) -> tuple[str, int]:
@@ -79,11 +82,10 @@ async def resolve_public(host: str, port: int) -> tuple[str, int]:
     addresses = {item[4][0] for item in infos}
     if not addresses:
         raise OSError("Destination did not resolve")
-    # Reject the entire result if any answer is non-public. Connect to a vetted
-    # numeric address so a second DNS lookup cannot change the destination.
     parsed = [ipaddress.ip_address(addr) for addr in addresses]
     if any(not ip.is_global for ip in parsed):
         raise PermissionError("Non-public destination address is not permitted")
+    # Connect to the vetted numeric address to avoid a second DNS lookup.
     return sorted(addresses)[0], port
 
 
@@ -113,15 +115,24 @@ async def handle_client(
     upstream_writer = None
     peer = client_writer.get_extra_info("peername")
     try:
-        raw = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=10)
+        raw = await asyncio.wait_for(
+            client_reader.readuntil(b"\r\n\r\n"), timeout=10
+        )
         if len(raw) > HEADER_LIMIT:
             raise ValueError("Headers too large")
         lines = raw.decode("iso-8859-1").split("\r\n")
         parts = lines[0].split(" ")
-        if len(parts) != 3 or parts[0].upper() != "CONNECT" or parts[2] not in ("HTTP/1.0", "HTTP/1.1"):
-            client_writer.write(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")
+        if (
+            len(parts) != 3
+            or parts[0].upper() != "CONNECT"
+            or parts[2] not in ("HTTP/1.0", "HTTP/1.1")
+        ):
+            client_writer.write(
+                b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n"
+            )
             await client_writer.drain()
             return
+
         headers: dict[str, str] = {}
         for line in lines[1:]:
             if not line:
@@ -130,24 +141,28 @@ async def handle_client(
             if not sep:
                 raise ValueError("Malformed header")
             headers[key.strip().lower()] = value.strip()
+
         if not authenticated(headers, username, password):
             client_writer.write(
                 b"HTTP/1.1 407 Proxy Authentication Required\r\n"
-                b"Proxy-Authenticate: Basic realm=\"Proxi\"\r\nConnection: close\r\n\r\n"
+                b"Proxy-Authenticate: Basic realm=\"Proxi\"\r\n"
+                b"Connection: close\r\n\r\n"
             )
             await client_writer.drain()
             return
 
         host, port = parse_authority(parts[1])
         if not host_is_allowed(host, allowlist):
-            client_writer.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            client_writer.write(
+                b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"
+            )
             await client_writer.drain()
             LOG.warning("Blocked destination host=%s peer=%s", host, peer)
             return
 
         ip, port = await resolve_public(host, port)
         upstream_reader, upstream_writer = await asyncio.wait_for(
-            asyncio.open_connection(ip, port, server_hostname=None), timeout=CONNECT_TIMEOUT
+            asyncio.open_connection(ip, port), timeout=CONNECT_TIMEOUT
         )
         client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         await client_writer.drain()
@@ -160,7 +175,9 @@ async def handle_client(
     except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError) as exc:
         LOG.info("Rejected malformed request peer=%s reason=%s", peer, exc)
         if not client_writer.is_closing():
-            client_writer.write(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            client_writer.write(
+                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+            )
             try:
                 await client_writer.drain()
             except ConnectionError:
@@ -168,7 +185,9 @@ async def handle_client(
     except PermissionError as exc:
         LOG.warning("Blocked destination peer=%s reason=%s", peer, exc)
         if not client_writer.is_closing():
-            client_writer.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            client_writer.write(
+                b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"
+            )
             try:
                 await client_writer.drain()
             except ConnectionError:
@@ -176,7 +195,9 @@ async def handle_client(
     except (OSError, asyncio.TimeoutError) as exc:
         LOG.warning("Upstream connection failed peer=%s reason=%s", peer, exc)
         if not client_writer.is_closing():
-            client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+            client_writer.write(
+                b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"
+            )
             try:
                 await client_writer.drain()
             except ConnectionError:
@@ -200,14 +221,19 @@ async def main() -> None:
         level=os.getenv("PROXI_LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    bind, port, username, allowlist = load_config()
+    bind, port, username, password, allowlist = load_config()
     server = await asyncio.start_server(
-        lambda r, w: handle_client(r, w, username, os.environ["PROXI_PASSWORD"], allowlist),
+        lambda r, w: handle_client(r, w, username, password, allowlist),
         bind,
         port,
         limit=HEADER_LIMIT,
     )
-    LOG.info("Restricted CONNECT proxy listening on %s:%s; allowlist=%s", bind, port, sorted(allowlist))
+    LOG.info(
+        "Restricted CONNECT proxy listening on %s:%s; allowlist=%s",
+        bind,
+        port,
+        sorted(allowlist),
+    )
     async with server:
         await server.serve_forever()
 
